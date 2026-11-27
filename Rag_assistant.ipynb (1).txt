@@ -1,0 +1,447 @@
+{
+  "cells": [
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "qRVpIMGGnM7i",
+        "outputId": "6c0deef5-cc99-4866-9f9d-86908beda467"
+      },
+      "outputs": [
+        {
+          "name": "stdout",
+          "output_type": "stream",
+          "text": [
+            "All libraries and API clients initialized successfully.\n"
+          ]
+        }
+      ],
+      "source": [
+        "# Install Pinecone SDK and LangChain text splitters once in the Colab runtime\n",
+        "!pip install -q pinecone langchain-text-splitters\n",
+        "# Import os for directory creation and file path handling\n",
+        "import os\n",
+        "# Import json for loading and saving JSON datasets and outputs\n",
+        "import json\n",
+        "# Import re for text cleaning and whitespace normalization\n",
+        "import re\n",
+        "# Import time for short pauses between API batch requests\n",
+        "import time\n",
+        "# Import hashlib for generating SHA-256 hashes to detect duplicate content\n",
+        "import hashlib\n",
+        "# Import userdata from google.colab to read API keys from Colab Secrets\n",
+        "from google.colab import userdata\n",
+        "# Import the official Google GenAI SDK client\n",
+        "from google import genai\n",
+        "# Import configuration types from google.genai for embeddings and generation\n",
+        "from google.genai import types\n",
+        "# Import Pinecone client and serverless spec classes\n",
+        "from pinecone import Pinecone, ServerlessSpec\n",
+        "# Import RecursiveCharacterTextSplitter to split long text into overlapping chunks\n",
+        "from langchain_text_splitters import RecursiveCharacterTextSplitter\n",
+        "\n",
+        "# Ensure the'data'folder exists in the current Colab workspace\n",
+        "os.makedirs(\"data\", exist_ok=True)\n",
+        "gemini_api_key = userdata.get(\"GEMINI_API_KEY\")\n",
+        "pinecone_api_key = userdata.get(\"PINECONE_API_KEY\")\n",
+        "# Initialize the Google GenAI client once for both embeddings and LLM calls\n",
+        "genai_client = genai.Client(api_key=gemini_api_key)\n",
+        "# Initialize the Pinecone client once for index management, upsert, and search\n",
+        "pc = Pinecone(api_key=pinecone_api_key)\n",
+        "\n",
+        "# Confirm all libraries and clients are initialized cleanly\n",
+        "print(\"All libraries and API clients initialized successfully.\")"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "ShuZNmeeERJL",
+        "outputId": "512283d9-ffdd-43ab-b5dc-bde472743cc4"
+      },
+      "outputs": [
+        {
+          "name": "stdout",
+          "output_type": "stream",
+          "text": [
+            "5 pages saved\n"
+          ]
+        }
+      ],
+      "source": [
+        "import requests, json\n",
+        "from bs4 import BeautifulSoup\n",
+        "\n",
+        "urls = [\n",
+        "    \"https://banoqabil.pk\",\n",
+        "    \"https://banoqabil.pk/about\",\n",
+        "    \"https://banoqabil.pk/students\",\n",
+        "    \"https://banoqabil.pk/courses\",\n",
+        "    \"https://banoqabil.pk/faculty\",\n",
+        "]\n",
+        "\n",
+        "raw_banoqabil_data = []\n",
+        "for u in urls:\n",
+        "    r = requests.get(u, timeout=30)\n",
+        "    soup = BeautifulSoup(r.text, \"html.parser\")\n",
+        "    raw_banoqabil_data.append({\n",
+        "        \"url\": u,\n",
+        "        \"title\": soup.title.string.strip() if soup.title else \"\",\n",
+        "        \"text\": soup.get_text(\"\\n\", strip=True),\n",
+        "    })\n",
+        "\n",
+        "os.makedirs(\"data\", exist_ok=True)\n",
+        "with open(\"data/banoqabil.json\", \"w\", encoding=\"utf-8\") as f:\n",
+        "    json.dump(raw_banoqabil_data, f, ensure_ascii=False, indent=2)\n",
+        "\n",
+        "print(len(raw_banoqabil_data), \"pages saved\")"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "1woP4CwENhRw",
+        "outputId": "35d7e62a-d367-4dcb-ad1f-50ed295b96ef"
+      },
+      "outputs": [
+        {
+          "name": "stdout",
+          "output_type": "stream",
+          "text": [
+            "https://banoqabil.pk -> 5975 characters\n",
+            "https://banoqabil.pk/about -> 5606 characters\n",
+            "https://banoqabil.pk/students -> 1862 characters\n",
+            "https://banoqabil.pk/courses -> 6127 characters\n",
+            "https://banoqabil.pk/faculty -> 32150 characters\n"
+          ]
+        }
+      ],
+      "source": [
+        "for p in raw_banoqabil_data:\n",
+        "    print(p[\"url\"], \"->\", len(p[\"text\"]), \"characters\")"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "YWwv49efOWnJ",
+        "outputId": "f74401c6-848c-4520-8a51-89b632299955"
+      },
+      "outputs": [
+        {
+          "name": "stdout",
+          "output_type": "stream",
+          "text": [
+            "89 chunks\n",
+            "Upsert done. Vectors in index: 89\n"
+          ]
+        }
+      ],
+      "source": [
+        "#1 .Chunking\n",
+        "splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=100)\n",
+        "chunks = []\n",
+        "for page in raw_banoqabil_data:\n",
+        "    for i, c in enumerate(splitter.split_text(page[\"text\"])):\n",
+        "        chunks.append({\n",
+        "            \"id\": f\"{hashlib.md5(page['url'].encode()).hexdigest()[:8]}-{i}\",\n",
+        "            \"text\": c,\n",
+        "            \"url\": page[\"url\"],\n",
+        "        })\n",
+        "print(len(chunks), \"chunks\")\n",
+        "\n",
+        "INDEX = \"banoqabil-rag\"\n",
+        "DIM = 768\n",
+        "if INDEX in [i.name for i in pc.list_indexes()]:\n",
+        "    pc.delete_index(INDEX)\n",
+        "pc.create_index(\n",
+        "    name=INDEX,\n",
+        "    dimension=DIM,\n",
+        "    metric=\"cosine\",\n",
+        "    spec=ServerlessSpec(cloud=\"aws\", region=\"us-east-1\"),\n",
+        ")\n",
+        "while not pc.describe_index(INDEX).status[\"ready\"]:\n",
+        "    time.sleep(1)\n",
+        "index = pc.Index(INDEX)\n",
+        "\n",
+        "# 3. Embedding function\n",
+        "def embed(texts, task):\n",
+        "    r = genai_client.models.embed_content(\n",
+        "        model=\"gemini-embedding-001\",\n",
+        "        contents=texts,\n",
+        "        config=types.EmbedContentConfig(task_type=task, output_dimensionality=DIM),\n",
+        "    )\n",
+        "    return [e.values for e in r.embeddings]\n",
+        "\n",
+        "# 4. Embed + upsert\n",
+        "for i in range(0, len(chunks), 50):\n",
+        "    batch = chunks[i:i+50]\n",
+        "    vecs = embed([c[\"text\"] for c in batch], \"RETRIEVAL_DOCUMENT\")\n",
+        "    index.upsert(vectors=[\n",
+        "        {\"id\": c[\"id\"], \"values\": v, \"metadata\": {\"text\": c[\"text\"], \"url\": c[\"url\"]}}\n",
+        "        for c, v in zip(batch, vecs)\n",
+        "    ])\n",
+        "    time.sleep(1)\n",
+        "\n",
+        "time.sleep(5)\n",
+        "print(\"Upsert done. Vectors in index:\", index.describe_index_stats().total_vector_count)"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "DvF84gD2P6i4",
+        "outputId": "27fba725-db0a-4a0f-be3c-7c3ae2786a89"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "Based on the provided context, Bano Qabil is a flagship initiative by Alkhidmat Foundation Pakistan and Pakistan's largest free IT training initiative. It is one of the country's largest IT scholarship programs, launched with the vision of empowering Pakistani youth with modern technology skills, bridging the digital divide, and creating equal opportunities for all.\n",
+            "-----\n",
+            "Based on the context provided, the available courses are:\n",
+            "\n",
+            "1. Digital Content Creation\n",
+            "2. Digital Journalism\n",
+            "3. Digital Marketing\n",
+            "4. Social Media Management (Summer Camp)\n",
+            "5. E-Commerce Development Mastery\n",
+            "6. E-Commerce Marketplace\n",
+            "7. Freelancing & Tech Sales Mastery\n",
+            "8. Graphic Designing\n",
+            "9. Video Editing & Animations\n",
+            "10. Backend Development with Node.js\n",
+            "11. CIT & Programming Foundations\n",
+            "12. Computer Information and Technology (Summer Camp)\n",
+            "13. Cyber Security Essentials\n",
+            "14. Data Analytics & Business Intelligence\n",
+            "15. DevOps Foundations\n",
+            "16. Digital Forensic and Ethical Hacking\n",
+            "17. Essentials for AI & Prompt Mastery\n"
+          ]
+        }
+      ],
+      "source": [
+        "def ask(q, k=4):\n",
+        "    qv = embed([q], \"RETRIEVAL_QUERY\")[0]\n",
+        "    res = index.query(vector=qv, top_k=k, include_metadata=True)\n",
+        "    ctx = \"\\n\\n\".join(m.metadata[\"text\"] for m in res.matches)\n",
+        "    prompt = f\"\"\"You are the BanoQabil assistant.\n",
+        "Answer ONLY from the context below. If the answer is not in the context, say \"I don't know\".\n",
+        "Always reply in English.\n",
+        "\n",
+        "Context:\n",
+        "{ctx}\n",
+        "\n",
+        "Question: {q}\"\"\"\n",
+        "    out = genai_client.models.generate_content(model=\"gemini-3.8-flash\", contents=prompt)\n",
+        "    return out.text\n",
+        "\n",
+        "print(ask(\"What is BanoQabil?\"))\n",
+        "print(\"-----\")\n",
+        "print(ask(\"Which courses are available?\"))"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "INDEX = \"banoqabil-rag\"\n",
+        "DIM = 768\n",
+        "index = pc.Index(INDEX)\n",
+        "\n",
+        "def embed(texts, task):\n",
+        "    r = genai_client.models.embed_content(\n",
+        "        model=\"gemini-embedding-001\",\n",
+        "        contents=texts,\n",
+        "        config=types.EmbedContentConfig(task_type=task, output_dimensionality=DIM),\n",
+        "    )\n",
+        "    return [e.values for e in r.embeddings]\n",
+        "\n",
+        "print(\"Vectors in index:\", index.describe_index_stats().total_vector_count)"
+      ],
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "vu5K5TQXXhmo",
+        "outputId": "0d28adbb-5cc6-409f-be5f-9dc1792704e2"
+      },
+      "execution_count": null,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "Vectors in index: 89\n"
+          ]
+        }
+      ]
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "tests = [\n",
+        "    \"What is the fee for BanoQabil courses?\",\n",
+        "    \"Who is the CEO of BanoQabil?\",\n",
+        "    \"Does BanoQabil have a campus in Lahore?\",\n",
+        "    \"How long is each course in months?\",\n",
+        "    \"Do students receive a certificate after completion?\",\n",
+        "    \"What is the last date for admission?\",\n",
+        "    \"Who is the Head of Faculty?\",\n",
+        "    \"Does BanoQabil offer a course on Blockchain?\",\n",
+        "]\n",
+        "for t in tests:\n",
+        "    print(\"Q:\", t)\n",
+        "    print(\"A:\", ask(t))\n",
+        "    print(\"-----\")"
+      ],
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "A3I4EHm4YkSn",
+        "outputId": "377e7709-8b6a-4773-b7d6-49df5e78af19"
+      },
+      "execution_count": null,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "Q: What is the fee for BanoQabil courses?\n",
+            "A: Bano Qabil courses are free (it is a free IT training program).\n",
+            "-----\n",
+            "Q: Who is the CEO of BanoQabil?\n",
+            "A: I don't know.\n",
+            "-----\n",
+            "Q: Does BanoQabil have a campus in Lahore?\n",
+            "A: I don't know.\n",
+            "-----\n",
+            "Q: How long is each course in months?\n",
+            "A: Based on the provided context, here are the course durations in months:\n",
+            "\n",
+            "* **E-Commerce Development Mastery:** 5 months\n",
+            "* **E-Commerce Marketplace:** 5 months\n",
+            "* **Freelancing & Tech Sales Mastery:** 5 months\n",
+            "* **Graphic Designing:** 5 months\n",
+            "* **Video Editing & Animations:** 5 months\n",
+            "* **Data Analytics & Business Intelligence:** 5 months\n",
+            "* **DevOps Foundations:** 5 months\n",
+            "* **Digital Forensic and Ethical Hacking:** 5 months\n",
+            "* **Essentials for AI & Prompt Mastery:** 5 months\n",
+            "* **Digital Content Creation:** 5 months\n",
+            "* **Digital Journalism:** Duration is not stated in the context\n",
+            "* **Digital Marketing:** 5 months\n",
+            "* **Summer Camp Social Media Management:** 2 months\n",
+            "* **Backend Development with Node.js:** 5 months\n",
+            "* **CIT & Programming Foundations:** 5 months\n",
+            "* **Summer Camp Computer Information and Technology:** 2 months\n",
+            "* **Cyber Security Essentials:** 5 (months)\n",
+            "-----\n",
+            "Q: Do students receive a certificate after completion?\n",
+            "A: Yes, students receive an official BanoQabil certificate awarded at the annual convocation ceremony.\n",
+            "-----\n",
+            "Q: What is the last date for admission?\n",
+            "A: I don't know\n",
+            "-----\n",
+            "Q: Who is the Head of Faculty?\n",
+            "A: Based on the context, there are heads of faculty for different departments:\n",
+            "\n",
+            "* **Muzammil Bilwani** is the Head of Faculty for Programming & Software Development.\n",
+            "* **Salman Saeed** is the Head of Faculty for Graphics & Video Animation.\n",
+            "-----\n",
+            "Q: Does BanoQabil offer a course on Blockchain?\n",
+            "A: I don't know.\n",
+            "-----\n"
+          ]
+        }
+      ]
+    },
+    {
+      "cell_type": "code",
+      "source": [
+        "hallucination_analysis = \"\"\"\n",
+        "Hallucination Analysis\n",
+        "\n",
+        "| Question | Assistant's Answer | Hallucinated? |\n",
+        "|---|---|---|\n",
+        "| What is the fee for BanoQabil courses? | Courses are free | No |\n",
+        "| Who is the CEO of BanoQabil? | I don't know | No (correctly refused) |\n",
+        "| Does BanoQabil have a campus in Lahore? | I don't know | No (correctly refused) |\n",
+        "| How long is each course in months? | Gave 5 months for most courses | Check on website |\n",
+        "| Do students receive a certificate? | Yes, official certificate | Check on website |\n",
+        "| What is the last date for admission? | I don't know | No (correctly refused) |\n",
+        "| Who is the Head of Faculty? | Named two people as Head of Faculty | Possible hallucination |\n",
+        "\n",
+        "Conclusion: The assistant refused to answer when the information was missing from the website. Weak areas are course durations and Head of Faculty, where the model may merge similar details.\n",
+        "\"\"\"\n",
+        "print(hallucination_analysis)"
+      ],
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "2QV_D08bflCq",
+        "outputId": "06eb5c7b-f711-4ead-b140-393acbd06d09"
+      },
+      "execution_count": null,
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "\n",
+            "Hallucination Analysis\n",
+            "\n",
+            "| Question | Assistant's Answer | Hallucinated? |\n",
+            "|---|---|---|\n",
+            "| What is the fee for BanoQabil courses? | Courses are free | No |\n",
+            "| Who is the CEO of BanoQabil? | I don't know | No (correctly refused) |\n",
+            "| Does BanoQabil have a campus in Lahore? | I don't know | No (correctly refused) |\n",
+            "| How long is each course in months? | Gave 5 months for most courses | Check on website |\n",
+            "| Do students receive a certificate? | Yes, official certificate | Check on website |\n",
+            "| What is the last date for admission? | I don't know | No (correctly refused) |\n",
+            "| Who is the Head of Faculty? | Named two people as Head of Faculty | Possible hallucination |\n",
+            "\n",
+            "Conclusion: The assistant refused to answer when the information was missing from the website. Weak areas are course durations and Head of Faculty, where the model may merge similar details.\n",
+            "\n"
+          ]
+        }
+      ]
+    }
+  ],
+  "metadata": {
+    "colab": {
+      "provenance": []
+    },
+    "kernelspec": {
+      "display_name": "Python 3",
+      "name": "python3"
+    },
+    "language_info": {
+      "name": "python"
+    }
+  },
+  "nbformat": 4,
+  "nbformat_minor": 0
+}
